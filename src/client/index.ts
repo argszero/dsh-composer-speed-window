@@ -62,5 +62,8 @@ export function apply(ctx: ClientContext): void {
 }
 
 export { RecentSpeedPill, STAT_ID } from './RecentSpeedPill'
-export { DEFAULT_WINDOW_STEPS, formatSpeed, lifetimeSpeed, recentSpeed, stepSample } from './window'
+export {
+  DEFAULT_MIN_MS_PER_TOKEN, DEFAULT_WINDOW_STEPS, ceilingSpeed, formatSpeed, isImplausibleSpeed,
+  lifetimeSpeed, recentSpeed, stepSample,
+} from './window'
 export type { StepSample, WindowSpeed } from './window'

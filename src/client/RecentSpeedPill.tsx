@@ -15,7 +15,9 @@ import type { SnapshotSelectorHook } from '@deepseek-ai/dsh-client-ui-slots'
 import type { ChatSnapshot } from '@deepseek-ai/dsh-client-ui-chat/client'
 // Type-only: merges the sessionStats key into SessionProjectionMap for useProjection.
 import type {} from '@deepseek-ai/dsh-session-stats/types'
-import { DEFAULT_WINDOW_STEPS, WindowFold, formatSpeed, lifetimeSpeed } from './window'
+import {
+  DEFAULT_WINDOW_STEPS, WindowFold, ceilingSpeed, formatSpeed, isImplausibleSpeed, lifetimeSpeed,
+} from './window'
 import type { SpeedWindowKey } from './locales'
 
 /** The dock entry id this control carries as `data-composer-stat`. */
@@ -60,9 +62,31 @@ export const RecentSpeedPill = memo(function RecentSpeedPill({
   const lifetime = lifetimeSpeed(stats ?? undefined)
   if (window.speed === null) return null
   const speed = formatSpeed(window.speed)
+  // The lifetime figure is the projection's own sum, with no per-step floor, so
+  // it is the one number here that can exceed what decoding allows: it is named
+  // as such instead of being printed as a speed beside the window reading.
+  if (lifetime !== null && isImplausibleSpeed(lifetime)) {
+    const text = t('window.fullImplausible', {
+      steps: window.steps, speed, lifetime: formatSpeed(lifetime),
+    })
+    return (
+      <span data-composer-stat={STAT_ID} title={text}>
+        {t('window.reading', { speed, steps: window.steps })}
+      </span>
+    )
+  }
+  const floored = window.floored > 0
+    ? { floored: window.floored, ceiling: formatSpeed(ceilingSpeed()) }
+    : undefined
   const text = lifetime === null
-    ? t('window.fullNoLifetime', { steps: window.steps, speed })
-    : t('window.full', { steps: window.steps, speed, lifetime: formatSpeed(lifetime) })
+    ? floored === undefined
+      ? t('window.fullNoLifetime', { steps: window.steps, speed })
+      : t('window.fullNoLifetimeFloored', { steps: window.steps, speed, ...floored })
+    : floored === undefined
+      ? t('window.full', { steps: window.steps, speed, lifetime: formatSpeed(lifetime) })
+      : t('window.fullFloored', {
+        steps: window.steps, speed, lifetime: formatSpeed(lifetime), ...floored,
+      })
   const label: ReactNode = t('window.reading', { speed, steps: window.steps })
   return (
     <span data-composer-stat={STAT_ID} title={text}>

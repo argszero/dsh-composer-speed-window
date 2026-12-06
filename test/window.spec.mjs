@@ -1,7 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  DEFAULT_WINDOW_STEPS, WindowFold, formatSpeed, lifetimeSpeed, recentSpeed, stepSample,
+  DEFAULT_MIN_MS_PER_TOKEN, DEFAULT_WINDOW_STEPS, WindowFold, ceilingSpeed, formatSpeed,
+  isImplausibleSpeed, lifetimeSpeed, recentSpeed, stepSample,
 } from '../src/client/window.ts'
 
 /** One settled assistant node: `decodeMs` of decode time for `tokens` completion tokens. */
@@ -117,4 +118,61 @@ test('the reading is formatted like the shipped one', () => {
   assert.equal(formatSpeed(86.14), '86')
   assert.equal(formatSpeed(9.44), '9.4')
   assert.equal(formatSpeed(-1), '0')
+})
+
+test('a step that ends in a tool call cannot report a rate decoding cannot reach', () => {
+  // The discussion #15009 shape: eight steps of 400 tokens whose recorded
+  // windows are 30 ms long. Summed raw that is 3,200 tokens / 240 ms = 13,333
+  // tok/s, which is the figure the report measured at 12,700.
+  const burst = Array.from({ length: 8 }, () => step(30, 400))
+  const window = recentSpeed(burst)
+  assert.equal(window.steps, 8)
+  assert.equal(window.outputTokens, 3_200)
+  // Each step is raised to the 400 ms its own token count needs, before summing.
+  assert.equal(window.decodeMs, 3_200)
+  assert.equal(window.speed, 1_000)
+  assert.equal(window.floored, 8)
+  assert.equal(isImplausibleSpeed(window.speed), false)
+})
+
+test('a genuine step is left exactly as it was measured', () => {
+  // 100 tokens in 5 s is a real 20 tok/s step, far above the floor.
+  const window = recentSpeed([step(5_000, 100)])
+  assert.equal(window.floored, 0)
+  assert.equal(window.decodeMs, 5_000)
+  assert.equal(window.speed, 20)
+})
+
+test('the floor is per step, so a slow step cannot lend its window to a burst', () => {
+  // 10 s for 100 tokens beside 400 tokens in 30 ms. Summed raw the pair reads
+  // 500 tokens / 10,030 ms; floored, the burst's window is 400 ms first.
+  const window = recentSpeed([step(10_000, 100), step(30, 400)], 8)
+  assert.equal(window.floored, 1)
+  assert.equal(window.decodeMs, 10_400)
+  assert.ok(Math.abs(window.speed - 500 / 10.4) < 1e-9, `speed ${window.speed}`)
+})
+
+test('the steps a later fold appends are floored the same way', () => {
+  const fold = new WindowFold(4)
+  const nodes = [step(1_000, 100)]
+  assert.equal(fold.update(nodes).floored, 0)
+  nodes.push(step(30, 400))
+  const reading = fold.update(nodes)
+  assert.equal(reading.floored, 1)
+  assert.equal(reading.decodeMs, 1_400)
+})
+
+test('a rate above the ceiling is named impossible rather than printed as a speed', () => {
+  assert.equal(ceilingSpeed(), 1_000)
+  assert.equal(ceilingSpeed(5), 200)
+  assert.equal(isImplausibleSpeed(13_333), true)  // #15009's measured shape
+  assert.equal(isImplausibleSpeed(193), false)    // the backend's own peak
+  assert.equal(isImplausibleSpeed(1_000), false)  // exactly at the ceiling
+  assert.equal(isImplausibleSpeed(1_001), true)
+})
+
+test('a floor must be a positive duration', () => {
+  assert.equal(DEFAULT_MIN_MS_PER_TOKEN, 1)
+  assert.throws(() => new WindowFold(4, 0), RangeError)
+  assert.throws(() => recentSpeed([step(1_000, 100)], 4, -1), RangeError)
 })

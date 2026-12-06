@@ -8,6 +8,35 @@ The composer's `activity` pill divides the session's whole decode time into its 
 
 A window is a different question, and it is answerable on the client: every settled assistant node carries `timing.firstTokenTime`, `timing.completedTime` and `usage.outputTokens`, which is exactly what `assistantStepReading` (`ui-chat` `contract/turn-metrics.ts:34-43`) reads.
 
+## The rate it will not print
+
+A window bounds the **scope** of the sum; it does not by itself bound the **rate**.
+A step that ends in a tool call reports its tokens in one burst, so its decode
+window collapses toward the clock's resolution while its token count is real — and
+a sum that adds those tokens to a denominator which barely grew leaves the range of
+any backend. Eight such steps (400 tokens, 30 ms each) fold to 3,200 tokens /
+240 ms = **13,333 tok/s**, which is the same shape
+[discussion #15009](https://github.com/deepseek-ai/deepseek-harness/discussions/15009)
+measured at 12,700 on the shipped pill. A window alone did not fix that; 0.1.0
+inherited it.
+
+So the fold floors **each step** before the sums are formed: no token counts as
+decoded faster than `DEFAULT_MIN_MS_PER_TOKEN` (1 ms, i.e. 1,000 tok/s), and a step
+whose window is shorter than its own token count needs is raised to that floor.
+The raised count comes back as `WindowSpeed.floored`, and the tooltip says so when
+it is non-zero.
+
+Raised rather than dropped, because the tokens are real and only their duration is
+unknown: the floor is a lower bound on that duration, which is what an unmeasurable
+window leaves to be said. Applied per step, so a slow step cannot lend its generous
+window to a burst beside it. A genuine step is untouched — 193 tok/s already spends
+5.2 ms per token, five times the floor.
+
+The lifetime figure in the tooltip is the `sessionStats` sum, which this plugin does
+not fold and therefore cannot floor. It is tested instead, with
+`isImplausibleSpeed`: above the same ceiling it is reported as a figure faster than
+any decode rather than printed as a speed beside the window reading.
+
 ## What it adds
 
 One new `conversation.composer.dock` entry, id `window-speed`, `order` 2 — so it sits after the shipped `activity` (order 0) and `usage` (order 1) pills. It replaces nothing: `ui-chat/README.md` states the rule this uses ("A new id adds a control"), and a new id at a distinct order cannot collide with another registrant's cell. Disable the row and the dock is exactly as it shipped.
@@ -30,15 +59,37 @@ Two properties keep the fold off the transcript — the cost the discussion's au
 
 A list that was re-paged (shorter, or with a different node where the previous fold ended) is folded from the tail again, so a stale cache cannot survive as a wrong number. The shipped `deriveStats` fallback instead folds every loaded node on each render.
 
-`test/window.spec.mjs` asserts both properties by counting *which* nodes the fold read, because comparing totals cannot tell a tail walk from a full fold. Measured against a naive arm — a fold that honours the eight-step limit but reads the whole list first, so it returns the same numbers — every totals assertion passes and both counting assertions fail: 7/9 there against 9/9 here.
+`test/window.spec.mjs` asserts the cost properties by counting *which* nodes the
+fold read, because comparing totals cannot tell a tail walk from a full fold, and
+asserts the floor by its effect on the totals. Both halves are checked against a
+mutation arm rather than asserted as a hope:
+
+- **A fold that reads the whole list, then takes the last eight** — same numbers
+  for any transcript — fails the tail-walk assertion: 14/15. That arm is the only
+  one that can tell the two apart, which is why it counts *which* nodes were read
+  instead of what the totals came out to.
+- **The fold with its floor removed** leaves the controls passing (a genuine step,
+  the ceiling function, the constructor) and the three floor arms failing: 12/15.
 
 ## Status
 
-The repository above is live; the **npm publication is pending**, so `dsh plugin add` cannot resolve the package name yet. This page changes when it can.
+The repository above is live and installable **from git today**; the **npm
+publication is pending**, so the bare package name does not resolve yet. Both forms
+are below.
 
 ## Install
 
-Once published:
+From git — this works now:
+
+```sh
+dsh plugin add github:argszero/dsh-composer-speed-window#v0.1.1
+```
+
+Pin the tag rather than the branch. The entry files the package needs (`lib/`) are
+committed, because a package installed from git is never built for you: `dsh plugin
+add` runs pnpm, which refuses a git dependency that declares an install hook.
+
+Once the npm publication lands:
 
 ```sh
 dsh plugin add @argszero/dsh-composer-speed-window

@@ -15,6 +15,17 @@
  * list. A transcript that was re-paged (shorter, or with a different node where
  * the previous fold ended) is folded from the tail again, so a stale cache can
  * never survive as a wrong number.
+ *
+ * **A rate is bounded by what decoding can physically do, and summing needs a
+ * per-step floor to keep that bound.** A step that ends in a tool call reports
+ * its tokens in one burst, so its decode window collapses toward the clock's
+ * resolution while its token count is real — and a sum that adds those tokens to
+ * a denominator that barely grew can leave the range of any backend. Folded
+ * without a floor, eight such steps read 13,333 tok/s; discussion #15009 reports
+ * the same shape on the shipped pill at 12,700. So no token counts as decoded
+ * faster than {@link DEFAULT_MIN_MS_PER_TOKEN}, and a step below that floor is
+ * raised to it *before* the sums are formed: the result is a lower bound on that
+ * step's true duration, which is what an unmeasurable window leaves to be said.
  */
 
 /** One settled assistant node's contribution, as far as this reading cares. */
@@ -29,10 +40,17 @@ export interface StepSample {
 export interface WindowSpeed {
   /** Decode-timed steps folded into `decodeMs` and `outputTokens`. */
   steps: number
-  /** Summed decode wall time over those steps. */
+  /** Summed decode wall time over those steps, after each step's floor. */
   decodeMs: number
   /** Summed output tokens over those steps. */
   outputTokens: number
+  /**
+   * Steps whose recorded decode window was shorter than their own token count
+   * could have taken, so the floor raised them. A non-zero count is the honest
+   * statement that this reading is a ceiling rather than a measurement: those
+   * steps' windows are timing artifacts, not fast decoding.
+   */
+  floored: number
   /** Tokens per second over the window; null when no step carried a usable duration. */
   speed: number | null
 }
@@ -47,10 +65,11 @@ export interface AssistantSample {
   usage?: unknown
 }
 
-/** A folded step: both halves present, the duration usable. */
+/** A folded step: both halves present, the duration usable, the floor applied. */
 interface TimedSample {
   decodeMs: number
   outputTokens: number
+  floored: boolean
 }
 
 /**
@@ -76,39 +95,91 @@ export function stepSample(node: AssistantSample): StepSample {
 export const DEFAULT_WINDOW_STEPS = 8
 
 /**
+ * The shortest wall time one decoded token can take, in milliseconds: 1 ms is
+ * 1,000 tokens per second, which is already beyond any backend that streams to
+ * this client. A step whose recorded window is shorter than
+ * `outputTokens * this` spent that window emitting a burst — a tool call
+ * assembled in one write — so the recorded duration measures the clock, not
+ * decoding. Raise it to bound a reading tighter; a genuine step is unaffected,
+ * because a real 193 tok/s step already spends 5.2 ms per token.
+ */
+export const DEFAULT_MIN_MS_PER_TOKEN = 1
+
+/**
  * Read one node's contribution to the window, or null when it is not a step.
  *
  * A step counts only when both halves were recorded and the decode duration is
  * positive: a node that reported no first-token delta has no throughput to
- * derive, and a zero duration would divide the window by nothing.
+ * derive, and a zero duration would divide the window by nothing. A usable step
+ * whose window is shorter than its token count could have taken is raised to
+ * that floor and flagged, rather than dropped — the tokens are real, and only
+ * their duration is unknown.
  * @param node - a node from the transcript.
+ * @param minMsPerToken - shortest wall time one token can take, in ms.
  * @returns the narrowed pair, or null.
  */
-function sampleOf(node: AssistantSample): TimedSample | null {
+function sampleOf(node: AssistantSample, minMsPerToken: number): TimedSample | null {
   if (node.kind !== 'assistant') return null
   const sample = stepSample(node)
   if (sample.decodeMs === null || sample.outputTokens === null || sample.decodeMs <= 0) return null
-  return { decodeMs: sample.decodeMs, outputTokens: sample.outputTokens }
+  const floor = sample.outputTokens * minMsPerToken
+  const raised = sample.decodeMs < floor
+  return {
+    decodeMs: raised ? floor : sample.decodeMs,
+    outputTokens: sample.outputTokens,
+    floored: raised,
+  }
 }
 
 /**
  * Sum a retained tail.
- * @param samples - decode-timed samples, oldest first.
+ * @param samples - decode-timed samples, oldest first, each already floored.
  * @returns the window totals and its tokens per second.
  */
 function total(samples: readonly TimedSample[]): WindowSpeed {
   let decodeMs = 0
   let outputTokens = 0
+  let floored = 0
   for (const sample of samples) {
     decodeMs += sample.decodeMs
     outputTokens += sample.outputTokens
+    if (sample.floored) floored += 1
   }
   return {
     steps: samples.length,
     decodeMs,
     outputTokens,
+    floored,
     speed: decodeMs > 0 ? outputTokens / (decodeMs / 1_000) : null,
   }
+}
+
+/**
+ * The fastest rate a decode window can imply under a floor. A figure above it
+ * did not come from a window long enough to measure.
+ * @param minMsPerToken - shortest wall time one token can take, in ms.
+ * @returns tokens per second.
+ */
+export function ceilingSpeed(minMsPerToken: number = DEFAULT_MIN_MS_PER_TOKEN): number {
+  return 1_000 / minMsPerToken
+}
+
+/**
+ * Whether a rate is faster than decoding can be.
+ *
+ * The test a figure this module did not fold has to pass on its own: the
+ * `sessionStats` lifetime average is summed by the projection with no per-step
+ * floor at all, so it is the one reading that can still quote an impossible
+ * number, and a caller displaying it is expected to ask first.
+ * @param speed - tokens per second.
+ * @param minMsPerToken - shortest wall time one token can take, in ms.
+ * @returns true when the figure is a timing artifact rather than a speed.
+ */
+export function isImplausibleSpeed(
+  speed: number,
+  minMsPerToken: number = DEFAULT_MIN_MS_PER_TOKEN,
+): boolean {
+  return speed > ceilingSpeed(minMsPerToken)
 }
 
 /**
@@ -123,6 +194,9 @@ export class WindowFold {
   /** How many decode-timed steps this reading keeps. */
   readonly limit: number
 
+  /** The per-step floor this reading applies, in ms per token. */
+  readonly minMsPerToken: number
+
   /** The retained tail, oldest first, at most `limit` entries. */
   #samples: TimedSample[] = []
 
@@ -133,16 +207,24 @@ export class WindowFold {
   #last: AssistantSample | undefined
 
   /** The reading as of the most recent {@link WindowFold.update}. */
-  #reading: WindowSpeed = { steps: 0, decodeMs: 0, outputTokens: 0, speed: null }
+  #reading: WindowSpeed = { steps: 0, decodeMs: 0, outputTokens: 0, floored: 0, speed: null }
 
   /**
    * @param limit - decode-timed steps to keep (default {@link DEFAULT_WINDOW_STEPS}).
+   * @param minMsPerToken - shortest wall time one token can take (default {@link DEFAULT_MIN_MS_PER_TOKEN}).
    */
-  constructor(limit: number = DEFAULT_WINDOW_STEPS) {
+  constructor(
+    limit: number = DEFAULT_WINDOW_STEPS,
+    minMsPerToken: number = DEFAULT_MIN_MS_PER_TOKEN,
+  ) {
     if (!Number.isInteger(limit) || limit < 1) {
       throw new RangeError(`window limit must be a positive integer, got ${String(limit)}`)
     }
+    if (!Number.isFinite(minMsPerToken) || minMsPerToken <= 0) {
+      throw new RangeError(`window floor must be a positive duration in ms, got ${String(minMsPerToken)}`)
+    }
     this.limit = limit
+    this.minMsPerToken = minMsPerToken
   }
 
   /** The reading as of the most recent {@link WindowFold.update}. */
@@ -162,7 +244,7 @@ export class WindowFold {
       && nodes[this.#scanned - 1] === this.#last
     if (appended) {
       for (let index = this.#scanned; index < nodes.length; index += 1) {
-        const sample = sampleOf(nodes[index]!)
+        const sample = sampleOf(nodes[index]!, this.minMsPerToken)
         if (sample === null) continue
         this.#samples.push(sample)
       }
@@ -172,7 +254,7 @@ export class WindowFold {
     } else {
       this.#samples = []
       for (let index = nodes.length - 1; index >= 0 && this.#samples.length < this.limit; index -= 1) {
-        const sample = sampleOf(nodes[index]!)
+        const sample = sampleOf(nodes[index]!, this.minMsPerToken)
         if (sample !== null) this.#samples.push(sample)
       }
       this.#samples.reverse()
@@ -189,17 +271,24 @@ export class WindowFold {
  * end of `nodes` so the cost is the tail rather than the transcript.
  * @param nodes - the Chat snapshot's settled nodes, in transcript order.
  * @param limit - how many decode-timed steps to fold (default {@link DEFAULT_WINDOW_STEPS}).
+ * @param minMsPerToken - shortest wall time one token can take (default {@link DEFAULT_MIN_MS_PER_TOKEN}).
  * @returns the window totals and its tokens per second.
  */
 export function recentSpeed(
   nodes: readonly AssistantSample[],
   limit: number = DEFAULT_WINDOW_STEPS,
+  minMsPerToken: number = DEFAULT_MIN_MS_PER_TOKEN,
 ): WindowSpeed {
-  return new WindowFold(limit).update(nodes)
+  return new WindowFold(limit, minMsPerToken).update(nodes)
 }
 
 /**
  * The whole-session rate the shipped pill shows, from the same projection.
+ *
+ * Returned as stated: this figure comes from sums this module does not fold, so
+ * it carries no per-step floor and may be impossible. A caller that displays it
+ * is expected to test it with {@link isImplausibleSpeed} and say so rather than
+ * print it as a speed.
  * @param stats - the `sessionStats` projection value, when served.
  * @returns tokens per second, or null without a decode duration.
  */

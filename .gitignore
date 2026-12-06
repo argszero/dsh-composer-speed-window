@@ -1,3 +1,10 @@
 node_modules/
-lib/
 *.tgz
+
+# `lib/` is committed on purpose. This package's only install channel today is
+# git (`npm publish` is pending), and a package installed from git is never
+# built for the consumer: `dsh plugin add` runs pnpm, which refuses a git
+# dependency that declares an install hook (`prepare`). Committing the build
+# output is what makes `dsh plugin add github:argszero/dsh-composer-speed-window`
+# resolve to a package whose entry files exist. `npm run build` refreshes it, and
+# it is rebuilt before every tag.

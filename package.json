@@ -1,7 +1,7 @@
 {
   "name": "@argszero/dsh-composer-speed-window",
   "description": "The composer speed reading over the last N decode-timed steps, next to the lifetime average the shipped pill shows. deepseek-harness discussion #14297.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publishConfig": {
     "access": "public"
   },
